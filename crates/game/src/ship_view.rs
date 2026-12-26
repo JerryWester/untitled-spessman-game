@@ -145,6 +145,12 @@ fn plastic(block: Block) -> StandardMaterial {
     }
 }
 
+/// Two edges of a block face, ordered so that `u × v` points along the normal.
+/// The other way round, the renderer shows the inside of every block.
+fn face_edges(normal: Vec3) -> (Vec3, Vec3) {
+    (normal.zxy() * normal.element_sum(), normal.yzx())
+}
+
 /// One mesh for each kind of block, with only the faces that can be seen.
 fn block_meshes(grid: &Grid) -> HashMap<Block, Mesh> {
     #[derive(Default)]
@@ -167,9 +173,7 @@ fn block_meshes(grid: &Grid) -> HashMap<Block, Mesh> {
             }
             let faces = faces.entry(block).or_default();
             let n = normal.as_vec3();
-            // Two edges of the face, ordered so that u × v points along the normal.
-            let u = n.yzx();
-            let v = n.zxy() * n.element_sum();
+            let (u, v) = face_edges(n);
             let centre = (cell.as_vec3() + 0.5 + n / 2.0) * CELL;
             let first = faces.positions.len() as u32;
             for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
@@ -200,4 +204,19 @@ fn block_meshes(grid: &Grid) -> HashMap<Block, Mesh> {
             (block, mesh)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_faces_point_outwards() {
+        for normal in [Vec3::X, Vec3::Y, Vec3::Z] {
+            for normal in [normal, -normal] {
+                let (u, v) = face_edges(normal);
+                assert_eq!(u.cross(v), normal);
+            }
+        }
+    }
 }
