@@ -16,7 +16,7 @@ use spessman_ship::physics::{
 };
 
 use crate::protocol::*;
-use crate::{MAX_PLAYERS, PRIVATE_KEY, PROTOCOL_ID, tick_duration};
+use crate::{MAX_PLAYERS, PRIVATE_KEY, PROTOCOL_ID, TIMEOUT_SECONDS, tick_duration};
 
 /// Runs the game world. Call [`listen`] to let players in.
 pub struct GameServerPlugin;
@@ -61,6 +61,7 @@ pub fn netcode_server() -> NetcodeServer {
         max_clients: MAX_PLAYERS,
         protocol_id: PROTOCOL_ID,
         private_key: PRIVATE_KEY,
+        client_timeout_secs: TIMEOUT_SECONDS,
         // The address players dial depends on their network, so it can't be checked here.
         server_addr_check: false,
         ..default()

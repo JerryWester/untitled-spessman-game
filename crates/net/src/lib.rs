@@ -24,6 +24,10 @@ pub const MAX_PLAYERS: usize = 8;
 /// Changes whenever old clients can no longer talk to new servers.
 pub(crate) const PROTOCOL_ID: u64 = 1;
 
+/// Silence for this long means the other side is gone. Long enough to sit out
+/// the pause while a slow computer prepares its graphics.
+pub(crate) const TIMEOUT_SECONDS: i32 = 10;
+
 /// There are no accounts yet, so anyone who can reach the port can join.
 pub(crate) const PRIVATE_KEY: [u8; 32] = [0; 32];
 

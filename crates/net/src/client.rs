@@ -15,7 +15,7 @@ use spessman_crew::{Surroundings, step};
 use spessman_ship::layout::ShipLayout;
 
 use crate::protocol::*;
-use crate::{PRIVATE_KEY, PROTOCOL_ID, tick_duration};
+use crate::{PRIVATE_KEY, PROTOCOL_ID, TIMEOUT_SECONDS, tick_duration};
 
 /// How far in the past other people and the ship are drawn, in server updates.
 ///
@@ -110,6 +110,7 @@ pub fn netcode_client(server: SocketAddr, client_id: u64) -> Result<NetcodeClien
     };
     let config = NetcodeConfig {
         token_expire_secs: -1,
+        client_timeout_secs: TIMEOUT_SECONDS,
         ..default()
     };
     Ok(NetcodeClient::new(auth, config)?)
