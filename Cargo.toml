@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/game"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/JerryWester/untitled-spessman-game"
+publish = false
+
+[workspace.dependencies]
+# Simulation crates use Bevy without graphics. The game crate turns the rest on.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "bevy_log",
+    "bevy_state",
+    "multi_threaded",
+    "serialize",
+] }
+avian3d = { version = "0.8", default-features = false, features = [
+    "3d",
+    "f64",
+    "parry-f64",
+    "parallel",
+] }
+lightyear = { version = "0.31", default-features = false, features = [
+    "std",
+    "client",
+    "server",
+    "replication",
+    "prediction",
+    "interpolation",
+    "frame_interpolation",
+    "input_native",
+    "netcode",
+    "udp",
+] }
+clap = { version = "4.6", features = ["derive"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+
+spessman_ship = { path = "crates/ship" }
+spessman_crew = { path = "crates/crew" }
+spessman_net = { path = "crates/net" }
+
+# Debug builds of the game are too slow to judge jitter by eye, so optimise
+# lightly here and fully in dependencies.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
