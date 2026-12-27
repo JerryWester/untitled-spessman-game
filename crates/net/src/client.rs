@@ -12,6 +12,7 @@ use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use spessman_crew::{Surroundings, step};
+use spessman_ship::hull::Hull;
 use spessman_ship::layout::ShipLayout;
 
 use crate::protocol::*;
@@ -85,11 +86,12 @@ impl Plugin for GameClientPlugin {
     }
 }
 
-/// Connects to a server over UDP.
-pub fn join(world: &mut World, server: SocketAddr) -> Result {
+/// Connects to a server over UDP. The server knows the player by `account`, and gives
+/// them back the body they had last time.
+pub fn join(world: &mut World, server: SocketAddr, account: u64) -> Result {
     let client = world
         .spawn((
-            netcode_client(server, rand::random())?,
+            netcode_client(server, account)?,
             LocalAddr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)),
             PeerAddr(server),
             UdpIo::default(),
@@ -151,6 +153,7 @@ fn send_input(
 fn predict_own_crew(
     time: Res<Time>,
     layout: Res<ShipLayout>,
+    hull: Res<Hull>,
     helms: Query<&Helm>,
     mut crew: Query<
         (
@@ -158,16 +161,20 @@ fn predict_own_crew(
             &Aboard,
             &mut CrewState,
             &ActionState<PlayerInput>,
+            Option<&Vitals>,
         ),
         With<Predicted>,
     >,
 ) {
-    for (number, aboard, mut state, input) in &mut crew {
+    for (number, aboard, mut state, input, vitals) in &mut crew {
         let pilot = helms.get(aboard.0).ok().and_then(|helm| helm.pilot);
         let around = Surroundings {
-            grid: &layout.grid,
+            grid: &hull,
+            gravity: layout.gravity,
             seat: layout.seat,
             seat_is_free: pilot.is_none_or(|p| p == *number),
+            awake: vitals.is_none_or(|v| v.awake),
+            vigour: vitals.map_or(1.0, Vitals::vigour),
         };
         step(&mut state.0, input.0.crew, &around, time.delta_secs());
     }

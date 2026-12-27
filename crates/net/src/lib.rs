@@ -7,7 +7,9 @@
 
 pub mod bot;
 pub mod client;
+mod life;
 pub mod protocol;
+pub mod save;
 pub mod server;
 
 use std::time::Duration;
@@ -22,7 +24,7 @@ pub const DEFAULT_PORT: u16 = 5888;
 pub const MAX_PLAYERS: usize = 8;
 
 /// Changes whenever old clients can no longer talk to new servers.
-pub(crate) const PROTOCOL_ID: u64 = 1;
+pub(crate) const PROTOCOL_ID: u64 = 2;
 
 /// Silence for this long means the other side is gone. Long enough to sit out
 /// the pause while a slow computer prepares its graphics.

@@ -37,12 +37,21 @@ lightyear = { version = "0.31", default-features = false, features = [
     "udp",
 ] }
 clap = { version = "4.6", features = ["derive"] }
+dirs = "6"
 rand = "0.10"
+ron = "0.12"
 serde = { version = "1", features = ["derive"] }
 
+spessman_matter = { path = "crates/matter" }
 spessman_ship = { path = "crates/ship" }
+spessman_body = { path = "crates/body" }
 spessman_crew = { path = "crates/crew" }
 spessman_net = { path = "crates/net" }
+
+# Bevy systems take what they need as arguments, which trips both of these.
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
 
 # Debug builds of the game are too slow to judge jitter by eye, so optimise
 # lightly here and fully in dependencies.

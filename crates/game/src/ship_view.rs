@@ -12,6 +12,7 @@ use bevy::transform::TransformSystems;
 use spessman_net::client::DrawSystems;
 use spessman_net::protocol::ShipPose;
 use spessman_ship::grid::{Block, CELL, Grid};
+use spessman_ship::hull::Damage;
 use spessman_ship::layout::{CEILING, ShipLayout};
 
 use crate::cutaway::{Cutaway, ShipMaterial};
@@ -20,16 +21,22 @@ use crate::cutaway::{Cutaway, ShipMaterial};
 #[derive(Component)]
 pub struct ShipView;
 
+/// The drawn part of one kind of block.
+#[derive(Component)]
+struct Blocks(Block);
+
 pub struct ShipViewPlugin;
 
 impl Plugin for ShipViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreStartup, build_ship).add_systems(
-            PostUpdate,
-            turn_ship
-                .in_set(DrawSystems)
-                .before(TransformSystems::Propagate),
-        );
+        app.add_systems(PreStartup, build_ship)
+            .add_systems(Update, show_damage)
+            .add_systems(
+                PostUpdate,
+                turn_ship
+                    .in_set(DrawSystems)
+                    .before(TransformSystems::Propagate),
+            );
     }
 }
 
@@ -57,6 +64,7 @@ fn build_ship(
 
     for (block, mesh) in block_meshes(&layout.grid) {
         commands.spawn((
+            Blocks(block),
             Mesh3d(meshes.add(mesh)),
             paint(plastic(block)),
             ChildOf(view),
@@ -113,6 +121,25 @@ fn build_ship(
     }
 }
 
+/// Draws the blocks again when some are lost or put back.
+fn show_damage(
+    layout: Res<ShipLayout>,
+    damage: Query<&Damage, Changed<Damage>>,
+    mut drawn: Query<(&Blocks, &mut Mesh3d)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    for damage in &damage {
+        let mut new = block_meshes(&damage.apply_to(&layout));
+        for (blocks, mut mesh) in &mut drawn {
+            // Even with every block of a kind gone there has to be a mesh.
+            let blocks = new
+                .remove(&blocks.0)
+                .unwrap_or_else(|| Cuboid::from_length(0.0).into());
+            mesh.0 = meshes.add(blocks);
+        }
+    }
+}
+
 /// Flat colour with a soft shine: everything here is made of plastic.
 pub fn shiny(color: Color) -> StandardMaterial {
     StandardMaterial {
@@ -134,6 +161,8 @@ fn plastic(block: Block) -> StandardMaterial {
         Block::Console => Color::srgb(0.13, 0.4, 0.66),
         Block::Engine => Color::srgb(0.22, 0.23, 0.26),
         Block::Rock => Color::srgb(0.45, 0.4, 0.36),
+        // Doors move, so `crate::devices` draws them.
+        Block::Door => Color::NONE,
     };
     StandardMaterial {
         alpha_mode: if block == Block::Glass {

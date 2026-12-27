@@ -10,9 +10,11 @@ publish.workspace = true
 [dependencies]
 bevy.workspace = true
 lightyear.workspace = true
-rand.workspace = true
+ron.workspace = true
 serde.workspace = true
+spessman_body.workspace = true
 spessman_crew.workspace = true
+spessman_matter.workspace = true
 spessman_ship.workspace = true
 
 [dev-dependencies]
@@ -21,3 +23,6 @@ lightyear = { workspace = true, features = ["crossbeam"] }
 # Swaps lightyear's clock for one the tests advance by hand.
 lightyear_core = { version = "0.31", features = ["test_utils"] }
 mock_instant = "0.6"
+
+[lints]
+workspace = true

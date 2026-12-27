@@ -3,11 +3,12 @@
 use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
-use spessman_crew::CrewInput;
+use spessman_crew::{CrewInput, Target};
 use spessman_net::client::{LocalCrew, LocalInput};
 use spessman_net::protocol::{CrewState, PlayerInput};
 use spessman_ship::flight::FlightInput;
 
+use crate::aim::{Aim, AimSystems};
 use crate::camera::{CameraInput, Orbit};
 
 /// How fast a body turns to face the way it is walking, in rad/s.
@@ -17,14 +18,19 @@ pub struct ControlsPlugin;
 
 impl Plugin for ControlsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreUpdate, read_controls.after(CameraInput));
+        app.add_systems(
+            PreUpdate,
+            read_controls.after(CameraInput).after(AimSystems),
+        );
     }
 }
 
 fn read_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
     orbit: Res<Orbit>,
+    aim: Res<Aim>,
     crew: Option<Single<&CrewState, LocalCrew>>,
     mut facing: Local<f32>,
     mut input: ResMut<LocalInput>,
@@ -37,9 +43,20 @@ fn read_controls(
 
     let mut asked = PlayerInput::default();
     asked.crew.pitch = orbit.pitch;
-    asked.crew.interact = keys.pressed(KeyCode::KeyF);
+    asked.succumb = keys.pressed(KeyCode::KeyG);
+    asked.test_breach = keys.pressed(KeyCode::F9);
 
-    if crew.is_some_and(|crew| crew.seated) {
+    let seated = crew.is_some_and(|crew| crew.seated);
+    asked.crew.interact = if keys.pressed(KeyCode::KeyF) {
+        // In the seat, using anything at all means getting up.
+        aim.for_key.or(seated.then_some(Target::Seat))
+    } else if mouse.pressed(MouseButton::Left) {
+        aim.pointed
+    } else {
+        None
+    };
+
+    if seated {
         *facing = 0.0;
         asked.flight = FlightInput {
             thrust: Vec3::new(sideways, axis(KeyCode::ControlLeft, KeyCode::Space), -ahead),

@@ -6,9 +6,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::transform::TransformSystems;
-use spessman_crew::WALK_SPEED;
+use spessman_crew::{HEIGHT, WALK_SPEED};
 use spessman_net::client::{DrawSystems, LocalCrew};
-use spessman_net::protocol::{CrewState, PlayerNumber};
+use spessman_net::protocol::{CrewState, PlayerNumber, Vitals};
 
 use crate::camera::Orbit;
 use crate::ship_view::{ShipView, shiny};
@@ -48,11 +48,35 @@ struct Limb {
     side: f32,
 }
 
+/// The picture on somebody's head.
+#[derive(Component)]
+struct Face {
+    of: Entity,
+    mood: Mood,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mood {
+    Well,
+    Struggling,
+    OutCold,
+}
+
+impl Mood {
+    fn of(vitals: Option<&Vitals>) -> Self {
+        match vitals {
+            Some(vitals) if !vitals.awake => Self::OutCold,
+            Some(vitals) if vitals.awareness < 0.8 => Self::Struggling,
+            _ => Self::Well,
+        }
+    }
+}
+
 pub struct CrewViewPlugin;
 
 impl Plugin for CrewViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (add_puppets, remove_puppets))
+        app.add_systems(Update, (add_puppets, remove_puppets, change_faces))
             .add_systems(
                 PostUpdate,
                 (pose_puppets, hide_own_puppet)
@@ -86,7 +110,7 @@ fn add_puppets(
         let skin = paint(Color::srgb(0.96, 0.8, 0.19));
         let trousers = paint(Color::srgb(0.64, 0.74, 0.28));
         let smile = MeshMaterial3d(materials.add(StandardMaterial {
-            base_color_texture: Some(images.add(draw_face())),
+            base_color_texture: Some(images.add(draw_face(Mood::Well))),
             alpha_mode: AlphaMode::Mask(0.5),
             ..shiny(Color::WHITE)
         }));
@@ -116,6 +140,10 @@ fn add_puppets(
                 ChildOf(puppet),
             ))
             .with_child((
+                Face {
+                    of: entity,
+                    mood: Mood::Well,
+                },
                 face,
                 smile,
                 Transform::from_xyz(0.0, 0.0, -0.6 * UNIT - 0.002)
@@ -157,6 +185,23 @@ fn remove_puppets(
     }
 }
 
+fn change_faces(
+    crew: Query<Option<&Vitals>, With<CrewState>>,
+    mut faces: Query<(&mut Face, &MeshMaterial3d<StandardMaterial>)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    for (mut face, material) in &mut faces {
+        let mood = Mood::of(crew.get(face.of).ok().flatten());
+        if face.mood != mood
+            && let Some(mut material) = materials.get_mut(&material.0)
+        {
+            material.base_color_texture = Some(images.add(draw_face(mood)));
+            face.mood = mood;
+        }
+    }
+}
+
 fn pose_puppets(
     time: Res<Time>,
     crew: Query<&CrewState>,
@@ -170,9 +215,16 @@ fn pose_puppets(
         let drop = if state.seated { SEAT_DROP } else { 0.0 };
         transform.translation = state.position - Vec3::Y * drop;
         transform.rotation = Quat::from_rotation_y(if state.seated { 0.0 } else { state.yaw });
+        if state.down {
+            // Flat on their back, with the middle of the body where they stood.
+            let shift = transform.rotation * Vec3::new(0.0, UNIT / 2.0, -HEIGHT / 2.0);
+            transform.translation += shift;
+            transform.rotation *= Quat::from_rotation_x(FRAC_PI_2);
+        }
 
         let speed = state.velocity.xz().length();
         puppet.stride += speed * time.delta_secs() * 2.4;
+        let on_feet = state.on_deck || state.down;
         let swing = puppet.stride.sin() * (speed / WALK_SPEED).min(1.0) * 0.9;
 
         let mut limbs = limbs.iter_many_mut(children);
@@ -181,7 +233,7 @@ fn pose_puppets(
             let Ok((limb, mut joint)) = child else {
                 continue;
             };
-            let angle = match (state.seated, state.on_deck, limb.arm) {
+            let angle = match (state.seated, on_feet, limb.arm) {
                 (true, _, true) => FRAC_PI_2 * 0.7,
                 (true, _, false) => FRAC_PI_2,
                 (false, false, true) => PI,
@@ -211,8 +263,8 @@ fn hide_own_puppet(
     }
 }
 
-/// Two eyes and a smile on a clear background.
-fn draw_face() -> Image {
+/// Two eyes and a mouth on a clear background.
+fn draw_face(mood: Mood) -> Image {
     const SIZE: u32 = 64;
     let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
@@ -220,8 +272,20 @@ fn draw_face() -> Image {
             let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / SIZE as f32 - 0.5;
             let eye = Vec2::new((p.x.abs() - 0.16) / 0.055, (p.y + 0.12) / 0.11).length() < 1.0;
             let ring = (p - Vec2::new(0.0, -0.02)).length();
-            let mouth = (0.26..0.32).contains(&ring) && p.y > 0.1;
-            pixels.extend([20, 20, 20, if eye || mouth { 255 } else { 0 }]);
+            let smile = (0.26..0.32).contains(&ring) && p.y > 0.1;
+
+            // An X for each eye.
+            let from_eye = Vec2::new(p.x.abs() - 0.16, p.y + 0.12).abs();
+            let cross = (from_eye.x - from_eye.y).abs() < 0.035 && from_eye.max_element() < 0.1;
+            let gasp = Vec2::new(p.x / 0.09, (p.y - 0.2) / 0.11).length() < 1.0;
+            let flat = p.x.abs() < 0.16 && (p.y - 0.2).abs() < 0.025;
+
+            let inked = match mood {
+                Mood::Well => eye || smile,
+                Mood::Struggling => eye || gasp,
+                Mood::OutCold => cross || flat,
+            };
+            pixels.extend([20, 20, 20, if inked { 255 } else { 0 }]);
         }
     }
     Image::new(

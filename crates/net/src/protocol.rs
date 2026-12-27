@@ -5,9 +5,12 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use lightyear::prelude::*;
 use serde::{Deserialize, Serialize};
+use spessman_body::Condition;
 use spessman_crew::{CrewBody, CrewInput};
 use spessman_ship::flight::FlightInput;
+use spessman_ship::hull::{Damage, Hull};
 use spessman_ship::layout::ShipLayout;
+use spessman_ship::vents::VentMode;
 
 /// Everything a player can ask for in one tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, Reflect)]
@@ -17,6 +20,10 @@ pub struct PlayerInput {
     pub flight: FlightInput,
     /// Press to keep the ship doing what it is doing, and again to let go.
     pub hold_course: bool,
+    /// Give up on a body that has passed out, and wake up in a new one.
+    pub succumb: bool,
+    /// Press to knock a hole in the hull nearby. There to try out breaches with.
+    pub test_breach: bool,
 }
 
 impl MapEntities for PlayerInput {
@@ -97,6 +104,7 @@ impl CrewState {
         confirmed.position.distance(predicted.position) > 0.005
             || confirmed.velocity.distance(predicted.velocity) > 0.05
             || confirmed.seated != predicted.seated
+            || confirmed.down != predicted.down
             || confirmed.on_deck != predicted.on_deck
     }
 }
@@ -117,17 +125,122 @@ impl Diffable<Vec3> for CrewState {
     }
 }
 
+/// The air somebody is in, in kPa.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct AirReading {
+    pub pressure: f32,
+    pub oxygen: f32,
+    pub carbon_dioxide: f32,
+}
+
+/// How a crew member is doing. Everybody can see everybody's.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct Vitals {
+    pub air: AirReading,
+    /// See [`Condition`].
+    pub blood_oxygen: f32,
+    pub awareness: f32,
+    pub awake: bool,
+    pub alive: bool,
+}
+
+impl Vitals {
+    /// Rounded, so that they are only sent when there is something to notice.
+    pub(crate) fn new(condition: &Condition, air: AirReading) -> Self {
+        let round = |value: f32, step: f32| (value / step).round() * step;
+        Self {
+            air: AirReading {
+                pressure: round(air.pressure, 1.0),
+                oxygen: round(air.oxygen, 0.1),
+                carbon_dioxide: round(air.carbon_dioxide, 0.1),
+            },
+            blood_oxygen: round(condition.blood_oxygen, 0.01),
+            awareness: round(condition.awareness, 0.05),
+            awake: condition.awake,
+            alive: condition.alive,
+        }
+    }
+
+    /// How much of their strength they have, from 0 to 1.
+    pub fn vigour(&self) -> f32 {
+        0.4 + 0.6 * self.awareness
+    }
+}
+
+/// A door in a ship. Where it is comes from the layout.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+pub struct Door {
+    pub number: u8,
+    pub open: bool,
+    /// There is too little air to breathe on at least one side.
+    pub warning: bool,
+}
+
+/// An air vent in a ship. Where it is comes from the layout.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+pub struct Vent {
+    pub number: u8,
+    pub mode: VentMode,
+}
+
+/// How a ship's life support is doing.
+#[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct ShipAir {
+    /// Oxygen left in the tank, as a share of what it held when full.
+    pub tank: f32,
+    pub leaks: Vec<LeakSpot>,
+}
+
+/// A place where air is rushing out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct LeakSpot {
+    pub cell: IVec3,
+    pub outwards: IVec3,
+    /// Pressure behind it, as a share of normal.
+    pub strength: f32,
+}
+
+/// Keeps [`Hull`] in step with the holes and the doors. The server and the client
+/// both do this, so that they agree about what is in the way.
+fn update_hull(
+    layout: Res<ShipLayout>,
+    damage: Query<&Damage>,
+    doors: Query<&Door>,
+    changed_damage: Query<(), Changed<Damage>>,
+    changed_doors: Query<(), Changed<Door>>,
+    mut hull: ResMut<Hull>,
+) {
+    if changed_damage.is_empty() && changed_doors.is_empty() {
+        return;
+    }
+    let intact = Damage::default();
+    let damage = damage.iter().next().unwrap_or(&intact);
+    *hull = Hull::new(&layout, damage, |number| {
+        doors
+            .iter()
+            .any(|door| usize::from(door.number) == number && !door.open)
+    });
+}
+
 /// Registers the messages. Add it after lightyear's own plugins.
 pub(crate) struct ProtocolPlugin;
 
 impl Plugin for ProtocolPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ShipLayout::starter());
+        let layout = ShipLayout::starter();
+        app.insert_resource(Hull(layout.grid.clone()))
+            .insert_resource(layout)
+            .add_systems(FixedPreUpdate, update_hull);
         app.add_plugins(input::native::InputPlugin::<PlayerInput>::default());
 
         app.component::<PlayerNumber>().replicate();
         app.component::<Aboard>().replicate();
         app.component::<Helm>().replicate();
+        app.component::<Damage>().replicate();
+        app.component::<ShipAir>().replicate();
+        app.component::<Door>().replicate();
+        app.component::<Vent>().replicate();
+        app.component::<Vitals>().replicate();
         app.component::<ShipPose>()
             .replicate()
             .add_interpolation_with_context(ShipPose::between);

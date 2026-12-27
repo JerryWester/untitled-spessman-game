@@ -1,7 +1,7 @@
 //! Players that play by themselves, for trying things out alone and for tests.
 
 use bevy::prelude::*;
-use spessman_crew::CrewInput;
+use spessman_crew::{CrewInput, Target};
 use spessman_ship::flight::FlightInput;
 
 use crate::client::{LocalCrew, LocalInput};
@@ -14,6 +14,8 @@ pub enum Bot {
     Walker,
     /// Takes the seat, then flies in changing turns.
     Pilot,
+    /// Does nothing, so that whoever adds it can press its buttons themselves.
+    Idle,
 }
 
 /// Corners of the lap around the hall, in the ship's space.
@@ -45,6 +47,7 @@ fn think(
 ) {
     let Some(crew) = crew else { return };
     let route = match *bot {
+        Bot::Idle => return,
         Bot::Walker => &LAP[..],
         Bot::Pilot => &TO_THE_SEAT[..],
     };
@@ -71,7 +74,7 @@ fn think(
     } else {
         PlayerInput {
             crew: CrewInput {
-                interact: !crew.seated,
+                interact: (!crew.seated).then_some(Target::Seat),
                 ..default()
             },
             flight: manoeuvre(time.elapsed_secs()),

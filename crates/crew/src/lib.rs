@@ -5,11 +5,15 @@
 //! turning or accelerating. The server and the predicting client run the same
 //! [`step`] and get the same answer.
 
+mod reach;
+
 use std::f32::consts::{PI, TAU};
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spessman_ship::grid::{CELL, Grid, cells_between};
+
+pub use reach::Target;
 
 /// Height of a crew member, in metres.
 pub const HEIGHT: f32 = 1.8;
@@ -32,8 +36,6 @@ const GRAVITY: f32 = 12.0;
 /// Slow enough that nobody can cross a whole cell in one step.
 const MAX_FALL_SPEED: f32 = 20.0;
 
-/// How close to the seat you must be to sit down.
-const SEAT_REACH: f32 = 1.6;
 /// Gap kept between a body and a wall, so that touching is not overlapping.
 const SKIN: f32 = 1e-3;
 
@@ -51,6 +53,8 @@ pub struct CrewBody {
     pub pitch: f32,
     pub on_deck: bool,
     pub seated: bool,
+    /// Passed out on the deck.
+    pub down: bool,
     /// Whether "use" was held last step, so that one press does one thing.
     using: bool,
 }
@@ -84,9 +88,24 @@ impl CrewBody {
         }
     }
 
-    /// Whether they could sit down in a seat at `seat`.
-    pub fn can_reach(&self, seat: Vec3) -> bool {
-        self.position.distance(seat) < SEAT_REACH
+    /// Where they see and breathe from. Lower down when they are lying on the deck.
+    pub fn face(&self) -> Vec3 {
+        if self.down {
+            self.position + Vec3::Y * 0.2
+        } else {
+            self.eye()
+        }
+    }
+
+    /// Whether they are at least partly in this cell.
+    pub fn is_in(&self, cell: IVec3) -> bool {
+        let (min, max) = bounds(self.position);
+        cell.cmpge(Grid::cell_at(min)).all() && cell.cmple(Grid::cell_at(max)).all()
+    }
+
+    /// Whether there is room for them where they are.
+    pub fn fits(&self, grid: &Grid) -> bool {
+        !overlaps(self.position, grid)
     }
 }
 
@@ -99,8 +118,8 @@ pub struct CrewInput {
     pub pitch: f32,
     pub run: bool,
     pub jump: bool,
-    /// Held to sit down or get up.
-    pub interact: bool,
+    /// The thing they are using, for as long as they hold the button.
+    pub interact: Option<Target>,
 }
 
 impl CrewInput {
@@ -120,37 +139,68 @@ impl CrewInput {
     }
 }
 
-/// The parts of a ship that a body can bump into or use.
+/// Everything that decides how a body can move.
 pub struct Surroundings<'a> {
     pub grid: &'a Grid,
+    /// Corners of the space with gravity in it. Outside it you drift.
+    pub gravity: (Vec3, Vec3),
     pub seat: Vec3,
     /// False while somebody else is sitting in it.
     pub seat_is_free: bool,
+    /// Whether they are conscious.
+    pub awake: bool,
+    /// How much of their strength they have, from 0 to 1.
+    pub vigour: f32,
 }
 
-/// Advances one body by `dt` seconds.
-pub fn step(body: &mut CrewBody, input: CrewInput, around: &Surroundings, dt: f32) {
-    let input = input.sanitised();
+/// Advances one body by `dt` seconds. Returns what they started using, if it is
+/// something other than the seat.
+pub fn step(
+    body: &mut CrewBody,
+    input: CrewInput,
+    around: &Surroundings,
+    dt: f32,
+) -> Option<Target> {
+    let mut input = input.sanitised();
+    body.down = !around.awake;
+    if body.down {
+        body.seated = false;
+        input = CrewInput {
+            yaw: body.yaw,
+            pitch: body.pitch,
+            ..default()
+        };
+    }
     body.yaw = input.yaw;
     body.pitch = input.pitch;
 
-    let pressed_use = input.interact && !body.using;
-    body.using = input.interact;
-    if pressed_use {
-        if body.seated {
-            body.seated = false;
-        } else if around.seat_is_free && body.can_reach(around.seat) {
-            body.seated = true;
+    let pressed = input.interact.filter(|_| !body.using);
+    body.using = input.interact.is_some();
+    let mut used = None;
+    match pressed {
+        Some(_) if body.seated => body.seated = false,
+        Some(Target::Seat) => {
+            body.seated =
+                around.seat_is_free && reach::is_close(body, around.seat, around.seat + Vec3::Y);
         }
+        other => used = other,
     }
     if body.seated {
         body.position = around.seat;
         body.velocity = Vec3::ZERO;
         body.on_deck = true;
-        return;
+        return used;
     }
 
-    let speed = if input.run { RUN_SPEED } else { WALK_SPEED };
+    let (lowest, highest) = around.gravity;
+    let weightless = body.position.cmplt(lowest).any() || body.position.cmpgt(highest).any();
+    if weightless {
+        body.on_deck = false;
+        body.position += body.velocity * dt;
+        return used;
+    }
+
+    let speed = if input.run { RUN_SPEED } else { WALK_SPEED } * around.vigour;
     let heading = Quat::from_rotation_y(input.yaw);
     let wanted = heading * Vec3::new(input.walk.x, 0.0, -input.walk.y) * speed;
     let acceleration = if body.on_deck {
@@ -177,16 +227,16 @@ pub fn step(body: &mut CrewBody, input: CrewInput, around: &Surroundings, dt: f3
             body.velocity[axis] = 0.0;
         }
     }
+    used
 }
 
 /// Moves along one axis and stops at the first solid cell. Returns whether it hit.
 fn slide(position: &mut Vec3, axis: usize, travel: f32, grid: &Grid) -> bool {
     position[axis] += travel;
-    let (min, max) = bounds(*position);
-    let hit = cells_between(Grid::cell_at(min), Grid::cell_at(max)).any(|c| grid.is_solid(c));
-    if !hit {
+    if !overlaps(*position, grid) {
         return false;
     }
+    let (min, max) = bounds(*position);
     // A step is shorter than a cell, so only the leading face can have crossed
     // into a new one. Put that face back on the boundary it crossed.
     if travel > 0.0 {
@@ -204,6 +254,11 @@ fn bounds(position: Vec3) -> (Vec3, Vec3) {
     (position - half, position + half + Vec3::Y * HEIGHT)
 }
 
+fn overlaps(position: Vec3, grid: &Grid) -> bool {
+    let (min, max) = bounds(position);
+    cells_between(Grid::cell_at(min), Grid::cell_at(max)).any(|c| grid.is_solid(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,14 +269,12 @@ mod tests {
     fn around(ship: &ShipLayout) -> Surroundings<'_> {
         Surroundings {
             grid: &ship.grid,
+            gravity: ship.gravity,
             seat: ship.seat,
             seat_is_free: true,
+            awake: true,
+            vigour: 1.0,
         }
-    }
-
-    fn overlaps(body: &CrewBody, grid: &Grid) -> bool {
-        let (min, max) = bounds(body.position);
-        cells_between(Grid::cell_at(min), Grid::cell_at(max)).any(|c| grid.is_solid(c))
     }
 
     #[test]
@@ -259,7 +312,7 @@ mod tests {
                 };
             }
             step(&mut body, input, &around(&ship), DT);
-            assert!(!overlaps(&body, &ship.grid), "in a wall at {body:?}");
+            assert!(body.fits(&ship.grid), "in a wall at {body:?}");
             furthest.0 = furthest.0.min(body.position);
             furthest.1 = furthest.1.max(body.position);
         }
@@ -279,8 +332,11 @@ mod tests {
         }
         let around = Surroundings {
             grid: &grid,
+            gravity: (Vec3::splat(-50.0), Vec3::splat(50.0)),
             seat: Vec3::splat(100.0),
             seat_is_free: true,
+            awake: true,
+            vigour: 1.0,
         };
         let forward = CrewInput {
             walk: Vec2::Y,
@@ -309,7 +365,7 @@ mod tests {
         let ship = ShipLayout::starter();
         let mut body = CrewBody::at(ship.seat + Vec3::Z);
         let press = CrewInput {
-            interact: true,
+            interact: Some(Target::Seat),
             ..default()
         };
         for _ in 0..10 {
@@ -319,7 +375,7 @@ mod tests {
         step(&mut body, CrewInput::default(), &around(&ship), DT);
         step(&mut body, press, &around(&ship), DT);
         assert!(!body.seated);
-        assert!(!overlaps(&body, &ship.grid));
+        assert!(body.fits(&ship.grid));
 
         let mut late = CrewBody::at(ship.seat + Vec3::Z);
         let taken = Surroundings {
@@ -328,5 +384,48 @@ mod tests {
         };
         step(&mut late, press, &taken, DT);
         assert!(!late.seated);
+    }
+
+    #[test]
+    fn passing_out_drops_you_and_frees_the_seat() {
+        let ship = ShipLayout::starter();
+        let mut body = CrewBody::at(ship.seat);
+        body.seated = true;
+        let out_cold = Surroundings {
+            awake: false,
+            ..around(&ship)
+        };
+        let run = CrewInput {
+            walk: Vec2::Y,
+            interact: Some(Target::Door(0)),
+            ..default()
+        };
+        for _ in 0..60 {
+            assert_eq!(step(&mut body, run, &out_cold, DT), None);
+        }
+        assert!(body.down && !body.seated);
+        assert!(body.position.distance(ship.seat) < 0.1, "{body:?}");
+
+        assert_eq!(
+            step(&mut body, run, &around(&ship), DT),
+            Some(Target::Door(0))
+        );
+        assert!(!body.down);
+    }
+
+    #[test]
+    fn outside_the_ship_you_drift() {
+        let ship = ShipLayout::starter();
+        let mut body = CrewBody::at(ship.gravity.0 - 1.0);
+        body.velocity = Vec3::new(0.0, -2.0, 0.5);
+        let push = CrewInput {
+            walk: Vec2::Y,
+            jump: true,
+            ..default()
+        };
+        for _ in 0..60 {
+            step(&mut body, push, &around(&ship), DT);
+        }
+        assert_eq!(body.velocity, Vec3::new(0.0, -2.0, 0.5));
     }
 }

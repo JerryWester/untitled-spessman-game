@@ -1,0 +1,22 @@
+// Every kind of organ. What an organ does is the set of parts it has, and any
+// organ can have any of them.
+//
+// gas_exchange  moves gas between the air being breathed and the blood
+// pump          pushes blood round the body. One healthy human heart is 1.0
+// mind          thinks, for as long as it gets oxygen
+// tissue        what keeps it alive, taken from the blood. It can go without
+//               for `endures` seconds before it is dead
+{
+    "human lungs": (
+        gas_exchange: Some((absorbs: "oxygen", expels: "carbon dioxide", rate: 0.0127)),
+        tissue: Some((uses: "oxygen", makes: "carbon dioxide", rate: 0.001, endures: 300.0)),
+    ),
+    "human heart": (
+        pump: Some((strength: 1.0)),
+        tissue: Some((uses: "oxygen", makes: "carbon dioxide", rate: 0.002, endures: 240.0)),
+    ),
+    "human brain": (
+        mind: Some(()),
+        tissue: Some((uses: "oxygen", makes: "carbon dioxide", rate: 0.004, endures: 40.0)),
+    ),
+}
