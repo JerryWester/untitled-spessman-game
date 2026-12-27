@@ -1,0 +1,19 @@
+[package]
+name = "spessman"
+description = "The game: windows, input, graphics and the command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "spessman"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true, features = ["default"] }
+clap.workspace = true
+spessman_crew.workspace = true
+spessman_net.workspace = true
+spessman_ship.workspace = true

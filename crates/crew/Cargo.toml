@@ -1,0 +1,13 @@
+[package]
+name = "spessman_crew"
+description = "How a crew member moves inside a ship"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy.workspace = true
+serde.workspace = true
+spessman_ship.workspace = true
