@@ -8,29 +8,58 @@ use lightyear::netcode::NetcodeServer;
 use lightyear::prelude::input::native::ActionState;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
-use spessman_crew::{CrewBody, Surroundings, step};
+use spessman_crew::{CrewBody, Surroundings, Target, step};
+use spessman_ship::hull::Hull;
 use spessman_ship::layout::ShipLayout;
 use spessman_ship::physics::{
-    Controls, LinearVelocity, PhysicsSystems, Position, Rotation, ShipPhysicsPlugin, ship_body,
-    steer_ships,
+    AngularVelocity, Controls, LinearVelocity, Physics, PhysicsSystems, PhysicsTime, Position,
+    Rotation, ShipPhysicsPlugin, ship_body, steer_ships,
 };
 
+use crate::life::{Clock, LifePlugin, LifeSystems, ship_life, spawn_devices};
 use crate::protocol::*;
+use crate::save::{Absent, Account, Person, SavedGame, remember_leaver};
 use crate::{MAX_PLAYERS, PRIVATE_KEY, PROTOCOL_ID, TIMEOUT_SECONDS, tick_duration};
 
 /// Runs the game world. Call [`listen`] to let players in.
+///
+/// Insert a [`StartFrom`] first to carry on from a save.
 pub struct GameServerPlugin;
+
+/// The save that the server starts from.
+#[derive(Resource)]
+pub struct StartFrom(pub SavedGame);
+
+/// What a crew member started using this tick.
+#[derive(Message, Clone, Copy, Debug)]
+pub(crate) struct Used {
+    pub by: Entity,
+    pub what: Target,
+}
+
+/// Run condition: the world stands still while nobody is playing.
+pub(crate) fn somebody_is_playing(crew: Query<(), With<CrewState>>) -> bool {
+    !crew.is_empty()
+}
 
 impl Plugin for GameServerPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ServerPlugins {
             tick_duration: tick_duration(),
         })
-        .add_plugins((ProtocolPlugin, ShipPhysicsPlugin))
+        .add_plugins((ProtocolPlugin, ShipPhysicsPlugin, LifePlugin))
+        .init_resource::<Absent>()
+        .add_message::<Used>()
         .insert_resource(ReplicationMetadata::new(tick_duration()))
         .add_observer(send_updates_to_new_link)
         .add_observer(welcome_player)
+        .add_observer(remember_leaver)
         .add_systems(Startup, launch_ship)
+        .configure_sets(
+            FixedUpdate,
+            LifeSystems.after(move_crew).before(take_the_helm),
+        )
+        .add_systems(FixedPreUpdate, pause_when_empty)
         .add_systems(
             FixedUpdate,
             (move_crew, take_the_helm).chain().before(steer_ships),
@@ -74,17 +103,51 @@ struct HelmMemory {
     hold_was_pressed: bool,
 }
 
-fn launch_ship(mut commands: Commands, layout: Res<ShipLayout>) {
+fn launch_ship(world: &mut World) {
+    let saved = world.remove_resource::<StartFrom>();
+    let layout = world.resource::<ShipLayout>().clone();
+    let SavedGame {
+        ticks,
+        ship,
+        people,
+        ..
+    } = saved.map_or_else(default, |StartFrom(game)| game);
+    world.insert_resource(Absent(people));
+    world.insert_resource(Clock(ticks));
+
+    let mut commands = world.commands();
+    spawn_devices(&mut commands, &layout, &ship);
     commands.spawn((
         Name::from("Ship"),
-        ship_body(&layout),
-        Position::default(),
-        ShipPose::default(),
-        Helm::default(),
+        ship_body(&ship.damage.apply_to(&layout)),
+        Position(ship.position),
+        Rotation(ship.rotation),
+        LinearVelocity(ship.velocity),
+        AngularVelocity(ship.spin),
+        Controls(ship.held_course.unwrap_or_default()),
+        ShipPose {
+            position: ship.position,
+            rotation: ship.rotation,
+            velocity: ship.velocity,
+        },
+        Helm {
+            pilot: None,
+            holding_course: ship.held_course.is_some(),
+        },
         HelmMemory::default(),
+        ship_life(&layout, ship),
         Replicate::to_clients(NetworkTarget::All),
         InterpolationTarget::to_clients(NetworkTarget::All),
     ));
+    world.flush();
+}
+
+fn pause_when_empty(crew: Query<(), With<CrewState>>, mut physics: ResMut<Time<Physics>>) {
+    if crew.is_empty() {
+        physics.pause();
+    } else if physics.is_paused() {
+        physics.unpause();
+    }
 }
 
 fn send_updates_to_new_link(link: On<Add<LinkOf>>, mut commands: Commands) {
@@ -97,6 +160,8 @@ fn welcome_player(
     ship: Single<Entity, With<Helm>>,
     players: Query<&PlayerNumber>,
     layout: Res<ShipLayout>,
+    hull: Res<Hull>,
+    mut absent: ResMut<Absent>,
     mut commands: Commands,
 ) {
     let Ok(&RemoteId(peer)) = clients.get(connected.entity) else {
@@ -108,37 +173,66 @@ fn welcome_player(
     };
     info!("{peer:?} joined as player {}", number + 1);
 
-    let start = layout.crew_starts[usize::from(number) % layout.crew_starts.len()];
-    commands.spawn((
-        Name::from(format!("Player {}", number + 1)),
-        PlayerNumber(number),
-        Aboard(*ship),
-        CrewState(CrewBody::at(start)),
-        ActionState::<PlayerInput>::default(),
-        Replicate::to_clients(NetworkTarget::All),
-        PredictionTarget::to_clients(NetworkTarget::Single(peer)),
-        InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(peer)),
-        // Leaving the game takes the crew member with you, until there are saves.
-        ControlledBy {
-            owner: connected.entity,
-            lifetime: Lifetime::SessionBased,
-        },
-    ));
+    let account = Account(peer.to_bits());
+    let mut person = absent.0.remove(&account.0).unwrap_or_else(|| {
+        let start = layout.crew_starts[usize::from(number) % layout.crew_starts.len()];
+        Person::healthy(CrewBody::at(start))
+    });
+    // A door may have shut where they were, or somebody else may be in the seat.
+    person.body.seated = false;
+    if !person.body.fits(&hull) {
+        person.body = CrewBody::at(layout.crew_starts[0]);
+    }
+
+    let crew = commands
+        .spawn((
+            Name::from(format!("Player {}", number + 1)),
+            PlayerNumber(number),
+            Aboard(*ship),
+            account,
+            CrewState(person.body),
+            ActionState::<PlayerInput>::default(),
+            Replicate::to_clients(NetworkTarget::All),
+            PredictionTarget::to_clients(NetworkTarget::Single(peer)),
+            InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(peer)),
+            // Leaving the game takes the crew member with you. `Absent` remembers them.
+            ControlledBy {
+                owner: connected.entity,
+                lifetime: Lifetime::SessionBased,
+            },
+        ))
+        .id();
+    person.inhabit(crew, &mut commands);
 }
 
 fn move_crew(
     time: Res<Time>,
     layout: Res<ShipLayout>,
-    mut crew: Query<(&PlayerNumber, &mut CrewState, &ActionState<PlayerInput>)>,
+    hull: Res<Hull>,
+    mut crew: Query<(
+        Entity,
+        &PlayerNumber,
+        &mut CrewState,
+        &ActionState<PlayerInput>,
+        &Vitals,
+    )>,
+    mut used: MessageWriter<Used>,
 ) {
-    let mut pilot = crew.iter().find(|(_, c, _)| c.seated).map(|(n, ..)| *n);
-    for (&number, mut state, input) in &mut crew {
+    let mut pilot = crew
+        .iter()
+        .find(|(_, _, state, ..)| state.seated)
+        .map(|(_, number, ..)| *number);
+    for (entity, &number, mut state, input, vitals) in &mut crew {
         let around = Surroundings {
-            grid: &layout.grid,
+            grid: &hull,
+            gravity: layout.gravity,
             seat: layout.seat,
             seat_is_free: pilot.is_none(),
+            awake: vitals.awake,
+            vigour: vitals.vigour(),
         };
-        step(&mut state.0, input.0.crew, &around, time.delta_secs());
+        let what = step(&mut state.0, input.0.crew, &around, time.delta_secs());
+        used.write_batch(what.map(|what| Used { by: entity, what }));
         // Two people can reach for the seat in the same tick. The first one gets it.
         if state.seated {
             pilot = Some(number);

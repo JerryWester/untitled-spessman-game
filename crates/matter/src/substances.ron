@@ -1,0 +1,9 @@
+// Every substance in the game, once each. Rooms, tanks and bodies all use this list.
+//
+// heat_capacity   joules to warm one mole by one degree
+// drowsy_above    pressure in the blood, in kPa, above which it dulls the mind
+[
+    (name: "oxygen", heat_capacity: 21.1),
+    (name: "nitrogen", heat_capacity: 20.8),
+    (name: "carbon dioxide", heat_capacity: 28.5, drowsy_above: Some(5.0)),
+]

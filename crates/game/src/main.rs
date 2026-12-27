@@ -1,28 +1,36 @@
 //! The game: `spessman host`, `spessman join <address>` and friends.
 
+mod aim;
 mod camera;
 mod controls;
 mod crew_view;
 mod cutaway;
+mod devices;
 mod hud;
 mod ship_view;
 mod sky;
+mod storage;
 
+use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bevy::app::ScheduleRunnerPlugin;
+use bevy::app::{ScheduleRunnerPlugin, TerminalCtrlCHandlerPlugin};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use spessman_net::DEFAULT_PORT;
 use spessman_net::bot::{Bot, BotPlugin};
 use spessman_net::client::{GameClientPlugin, join};
-use spessman_net::server::{GameServerPlugin, listen};
+use spessman_net::save::{AutosavePlugin, SavedGame};
+use spessman_net::server::{GameServerPlugin, StartFrom, listen};
 
 #[derive(Parser)]
-#[command(version, about = "Walk around inside a moving ship, with company")]
+#[command(version, about = "Fly a ship with friends, and keep the air in it")]
 struct Cli {
     #[command(subcommand)]
     mode: Option<Mode>,
@@ -34,17 +42,25 @@ enum Mode {
     Host {
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+        #[command(flatten)]
+        world: WorldChoice,
+        #[command(flatten)]
+        player: PlayerChoice,
     },
     /// Join somebody else's game
     Join {
         /// Their address, such as 192.168.1.20 or 192.168.1.20:5888
         #[arg(value_parser = parse_address)]
         address: SocketAddr,
+        #[command(flatten)]
+        player: PlayerChoice,
     },
     /// Run a game without playing in it or opening a window
     Server {
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+        #[command(flatten)]
+        world: WorldChoice,
     },
     /// Join as a scripted player without a window, for company while testing
     Bot {
@@ -57,20 +73,56 @@ enum Mode {
     },
 }
 
-fn main() -> AppExit {
+#[derive(Args)]
+struct WorldChoice {
+    /// Which saved world to carry on with. A new name starts a new world
+    #[arg(long, value_name = "NAME", value_parser = storage::parse_name, default_value = "first")]
+    world: String,
+}
+
+#[derive(Args)]
+struct PlayerChoice {
+    /// Who to play as, to run two copies of the game on one computer
+    #[arg(long = "as", value_name = "NAME", value_parser = storage::parse_name, default_value = "me")]
+    player: String,
+}
+
+fn main() -> Result<AppExit, Box<dyn Error>> {
+    // Without a command, host. The defaults come from the same place either way.
     let mode = Cli::parse()
         .mode
-        .unwrap_or(Mode::Host { port: DEFAULT_PORT });
-    match mode {
-        Mode::Host { port } => {
+        .or_else(|| Cli::parse_from(["spessman", "host"]).mode)
+        .expect("host is a command");
+    Ok(match mode {
+        Mode::Host {
+            port,
+            world,
+            player,
+        } => {
+            let account = storage::account(&player.player)?;
             // Hosting is a server on this machine that you also happen to join.
-            std::thread::spawn(move || server(port).run());
-            play(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port))
+            let start = Start::read(port, &world.world)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let server = std::thread::spawn(move || {
+                let mut app = server(start);
+                app.add_systems(Update, move |mut exit: MessageWriter<AppExit>| {
+                    if stopped.load(Ordering::Relaxed) {
+                        exit.write(AppExit::Success);
+                    }
+                });
+                app.run()
+            });
+            let exit = play(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port), account);
+            // It saves on its way out, so wait for it.
+            stop.store(true, Ordering::Relaxed);
+            server.join().map_err(|_| "the game server crashed")?;
+            exit
         }
-        Mode::Join { address } => play(address),
-        Mode::Server { port } => {
-            let mut app = server(port);
-            app.add_plugins(LogPlugin::default());
+        Mode::Join { address, player } => play(address, storage::account(&player.player)?),
+        Mode::Server { port, world } => {
+            let mut app = server(Start::read(port, &world.world)?);
+            app.add_plugins((LogPlugin::default(), TerminalCtrlCHandlerPlugin));
             info!("Listening on UDP port {port}");
             app.run()
         }
@@ -78,13 +130,13 @@ fn main() -> AppExit {
             let bot = if pilot { Bot::Pilot } else { Bot::Walker };
             let mut app = headless();
             app.add_plugins((LogPlugin::default(), GameClientPlugin, BotPlugin(bot)));
-            connect(&mut app, address);
+            connect(&mut app, address, rand::random());
             app.run()
         }
-    }
+    })
 }
 
-fn play(address: SocketAddr) -> AppExit {
+fn play(address: SocketAddr, account: u64) -> AppExit {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
@@ -95,27 +147,57 @@ fn play(address: SocketAddr) -> AppExit {
     }))
     .add_plugins(GameClientPlugin)
     .add_plugins((
+        aim::AimPlugin,
         camera::CameraPlugin,
         controls::ControlsPlugin,
         cutaway::CutawayPlugin,
         ship_view::ShipViewPlugin,
         crew_view::CrewViewPlugin,
+        devices::DevicesPlugin,
         sky::SkyPlugin,
         hud::HudPlugin,
     ));
-    connect(&mut app, address);
+    connect(&mut app, address, account);
     app.run()
 }
 
-fn server(port: u16) -> App {
+/// What a server needs to know before it starts.
+struct Start {
+    port: u16,
+    save_file: PathBuf,
+    save: Option<SavedGame>,
+}
+
+impl Start {
+    /// Reads the save first, so that a bad one is reported before a window opens
+    /// and is never overwritten.
+    fn read(port: u16, world: &str) -> Result<Self, Box<dyn Error>> {
+        let save_file = storage::world_path(world)?;
+        let save = SavedGame::read(&save_file)?;
+        Ok(Self {
+            port,
+            save_file,
+            save,
+        })
+    }
+}
+
+fn server(start: Start) -> App {
     let mut app = headless();
-    app.add_plugins(GameServerPlugin);
-    app.add_systems(PostStartup, move |world: &mut World| listen(world, port));
+    if let Some(save) = start.save {
+        app.insert_resource(StartFrom(save));
+    }
+    app.add_plugins((GameServerPlugin, AutosavePlugin(start.save_file)));
+    app.add_systems(PostStartup, move |world: &mut World| {
+        listen(world, start.port)
+    });
     app
 }
 
-fn connect(app: &mut App, address: SocketAddr) {
-    app.add_systems(PostStartup, move |world: &mut World| join(world, address));
+fn connect(app: &mut App, address: SocketAddr, account: u64) {
+    app.add_systems(PostStartup, move |world: &mut World| {
+        join(world, address, account)
+    });
 }
 
 /// An app with no window that wakes up often enough never to be late for a tick.

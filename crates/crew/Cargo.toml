@@ -11,3 +11,6 @@ publish.workspace = true
 bevy.workspace = true
 serde.workspace = true
 spessman_ship.workspace = true
+
+[lints]
+workspace = true

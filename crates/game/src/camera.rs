@@ -58,6 +58,11 @@ impl Orbit {
         self.distance == 0.0
     }
 
+    /// The direction the camera points in, in the ship's space.
+    pub fn looking(&self) -> Dir3 {
+        Dir3::new(self.rotation() * Vec3::NEG_Z).unwrap_or(Dir3::NEG_Z)
+    }
+
     fn rotation(&self) -> Quat {
         Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
     }
@@ -194,7 +199,7 @@ fn place_camera(
     let (Some(crew), Some(ship)) = (crew, ship) else {
         return;
     };
-    let head = crew.eye();
+    let head = crew.face();
     camera.rotation = orbit.rotation();
     camera.translation = head + camera.rotation * Vec3::Z * orbit.distance;
 

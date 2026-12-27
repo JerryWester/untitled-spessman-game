@@ -1,146 +1,18 @@
 //! Milestone 0: two people walk around inside a ship while it turns and
 //! accelerates, with no jitter.
 //!
-//! Runs the real server and real clients in one process. The clock is stepped
-//! by hand and the packets go through a pretend bad connection. What each
-//! player would see is measured on every frame they would draw.
+//! What each player would see is measured on every frame they would draw.
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+mod common;
 
-use bevy::app::PluginsState;
-use bevy::platform::time::Instant;
 use bevy::prelude::*;
-use bevy::state::app::StatesPlugin;
-use bevy::time::TimeUpdateStrategy;
-use lightyear::crossbeam::CrossbeamIo;
-use lightyear::prelude::server::{NetcodeServer, Start};
-use lightyear::prelude::*;
-use mock_instant::global::MockClock;
+use common::{FRAME_RATE, Game};
 use spessman_crew::WALK_SPEED;
-use spessman_net::bot::{Bot, BotPlugin, manoeuvre};
-use spessman_net::client::{GameClientPlugin, LocalCrew, client_link, netcode_client};
+use spessman_net::bot::{Bot, manoeuvre};
+use spessman_net::client::LocalCrew;
 use spessman_net::protocol::{CrewState, Helm, PlayerNumber, ShipPose};
-use spessman_net::server::{GameServerPlugin, netcode_server};
 use spessman_ship::flight::MAX_TURN;
 use spessman_ship::physics::{Controls, steer_ships};
-
-/// Drawn frames per second. Not a multiple of the tick rate, as on most screens.
-const FRAME_RATE: f64 = 144.0;
-
-/// One way. A round trip is 100 ms with up to 20 ms of variation, and one packet
-/// in fifty is lost.
-fn bad_connection() -> RecvLinkConditioner {
-    RecvLinkConditioner::new(
-        LinkConditionerConfig::default()
-            .with_incoming_latency(Duration::from_millis(50))
-            .with_incoming_jitter(Duration::from_millis(5))
-            .with_fixed_loss(0.02),
-    )
-}
-
-/// The pretend clock is shared by the whole process, so tests take turns.
-static CLOCK: Mutex<()> = Mutex::new(());
-
-struct Game {
-    server: App,
-    server_entity: Entity,
-    clients: Vec<App>,
-    now: Instant,
-    _turn: MutexGuard<'static, ()>,
-}
-
-impl Game {
-    fn new(bots: &[Bot]) -> Self {
-        let turn = CLOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-
-        let mut server = headless_app();
-        server.add_plugins(GameServerPlugin);
-        let server_entity = server.world_mut().spawn(netcode_server()).id();
-        assert!(server.world().get::<NetcodeServer>(server_entity).is_some());
-
-        let mut clients = Vec::new();
-        for (i, &bot) in bots.iter().enumerate() {
-            let (client_io, server_io) = CrossbeamIo::new_pair();
-            let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1000 + i as u16);
-            server.world_mut().spawn((
-                LinkOf {
-                    endpoint: server_entity,
-                },
-                Link::default().with_conditioner(Some(bad_connection())),
-                PeerAddr(address),
-                Linked,
-                server_io,
-            ));
-
-            let mut client = headless_app();
-            client.add_plugins((GameClientPlugin, BotPlugin(bot)));
-            start(&mut client, now);
-            let link = client
-                .world_mut()
-                .spawn((
-                    netcode_client(address, i as u64 + 1).unwrap(),
-                    client_link(Some(bad_connection())),
-                    client_io,
-                ))
-                .id();
-            client.world_mut().trigger(Connect { entity: link });
-            clients.push(client);
-        }
-
-        Self {
-            server,
-            server_entity,
-            clients,
-            now,
-            _turn: turn,
-        }
-    }
-
-    fn start(&mut self) {
-        start(&mut self.server, self.now);
-        self.server.world_mut().trigger(Start {
-            entity: self.server_entity,
-        });
-    }
-
-    fn frame(&mut self) {
-        let step = Duration::from_secs_f64(1.0 / FRAME_RATE);
-        self.now += step;
-        MockClock::advance(step);
-        for app in self.clients.iter_mut().chain([&mut self.server]) {
-            app.insert_resource(TimeUpdateStrategy::ManualInstant(self.now));
-            app.update();
-        }
-    }
-
-    fn run(&mut self, seconds: f64) {
-        for _ in 0..(seconds * FRAME_RATE) as usize {
-            self.frame();
-        }
-    }
-}
-
-fn headless_app() -> App {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, StatesPlugin, TransformPlugin));
-    app
-}
-
-fn start(app: &mut App, now: Instant) {
-    while app.plugins_state() == PluginsState::Adding {
-        std::thread::yield_now();
-    }
-    app.finish();
-    app.cleanup();
-    app.world_mut()
-        .resource_mut::<Time<Real>>()
-        .update_with_instant(now);
-}
 
 fn crew_seen_by(client: &mut App) -> Vec<(u8, CrewState)> {
     let mut query = client.world_mut().query::<(&PlayerNumber, &CrewState)>();

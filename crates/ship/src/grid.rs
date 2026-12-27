@@ -24,6 +24,8 @@ pub enum Block {
     Console,
     Engine,
     Rock,
+    /// A closed door. It is only in the grid while it is in the way.
+    Door,
 }
 
 impl Block {
@@ -81,6 +83,15 @@ impl Grid {
         self.get(cell).is_solid()
     }
 
+    /// Whether nothing solid is between two points, apart from what is in the last cell.
+    pub fn is_clear_between(&self, from: Vec3, to: Vec3) -> bool {
+        let last = Self::cell_at(to);
+        let steps = (from.distance(to) / (CELL * 0.1)).ceil() as i32;
+        (0..steps)
+            .map(|i| Self::cell_at(from.lerp(to, i as f32 / steps as f32)))
+            .all(|cell| cell == last || !self.is_solid(cell))
+    }
+
     /// The cell that contains a point given in metres.
     pub fn cell_at(point: Vec3) -> IVec3 {
         (point / CELL).floor().as_ivec3()
@@ -133,6 +144,18 @@ impl Grid {
         }
         cuboids
     }
+}
+
+/// The middle of a cell, in metres.
+pub fn centre_of(cell: IVec3) -> Vec3 {
+    (cell.as_vec3() + 0.5) * CELL
+}
+
+/// The six cells that share a face with this one.
+pub fn neighbours(cell: IVec3) -> impl Iterator<Item = IVec3> {
+    [IVec3::X, IVec3::Y, IVec3::Z]
+        .into_iter()
+        .flat_map(move |step| [cell + step, cell - step])
 }
 
 /// Every cell in the box from `min` to `max`, both included.
